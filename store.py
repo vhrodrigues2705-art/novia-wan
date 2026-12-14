@@ -40,56 +40,107 @@ def small(t):
         put(t,'opt/wan/base/'+name,b)
 def crane(*args):
     return subprocess.check_output(['crane',*args],text=True).strip()
-class Slice:
-    def __init__(self,fd,h):self.fd,self.h=fd,h
-    def read(self,n):
-        b=self.fd.read(n);self.h.update(b);return b
-def layers(stream,name,meta,temp,limit=5_500_000_000):
-    # Keep only one bounded layer on disk. Hash the original file across all parts.
-    h=hashlib.sha256()
-    left=meta['size']
-    index=0
-    while left:
-        size=min(limit,left)
-        key='opt/wan/base/'+name
-        if name.endswith('.gguf'):key=f'opt/wan/gguf.{index}'
-        elif left>limit:raise ValueError(name)
-        with tarfile.open(temp,'w:gz',compresslevel=1) as t:
-            ent=tarfile.TarInfo(key);ent.size=size
-            t.addfile(ent,Slice(stream,h))
-        index+=1;left-=size
-        if not left and (stream.read(1) or h.hexdigest()!=meta['sha256']):raise ValueError(name)
-        yield temp
-        temp.unlink()
+# Immutable verified manifest from the interrupted build, including gguf.0.
+CHECKPOINT='sha256:c5b1e0bba318794f2e6b971e5631ce2770f14aebcfbbb6c978172a6d74a94b65'
+PART0='sha256:367cf5b70358490de45987521bec67ea3449c1747298c9374329fa53fee24a0e'
+OFFSET=5_500_000_000
+def retry(fn):
+    for n in range(5):
+        try:return fn()
+        except (OSError, subprocess.CalledProcessError,tarfile.TarError):
+            if n==4:raise
+            time.sleep(2**(n+1))
+
+def prefix_hash(repo,tmp):
+    # Read the existing layer only for whole-file integrity. Never push it again.
+    with tmp.open('wb') as dst:
+        subprocess.run(['crane','blob',repo+'@'+PART0],stdout=dst,check=True)
+    with tmp.open('rb') as f:
+        if 'sha256:'+hashlib.file_digest(f,'sha256').hexdigest()!=PART0:raise IOError('prefix digest')
+    with tarfile.open(tmp,'r:gz') as t:
+        entry=t.next()
+        if entry.name!='opt/wan/gguf.0' or entry.size!=OFFSET:raise ValueError('wrong first part')
+        with t.extractfile(entry) as data:h=hashlib.file_digest(data,'sha256')
+    tmp.unlink()
+    return h
+
+def download_remaining(url,size,path,offset=OFFSET,opener=urllib.request.urlopen):
+    # Each new request gets a fresh signed URL and resumes at the last byte on disk.
+    import http.client
+    failures=0
+    with path.open('ab') as dst:
+        if dst.tell()>size-offset:raise ValueError('invalid checkpoint')
+        while offset+dst.tell()<size:
+            start=offset+dst.tell()
+            end=min(size-1,start+128*1024**2-1)
+            req=urllib.request.Request(url+f'?download=true&offset={start}&attempt={failures}',
+                headers={'Range':f'bytes={start}-{end}','Accept-Encoding':'identity'})
+            try:
+                with opener(req,timeout=120) as r:
+                    if r.status!=206 or r.headers.get('Content-Range')!=f'bytes {start}-{end}/{size}':
+                        raise IOError('server did not honor exact range')
+                    left=end-start+1
+                    while left:
+                        data=r.read(min(left,1024**2))
+                        if not data:raise EOFError('short response')
+                        dst.write(data)
+                        left-=len(data)
+                dst.flush()
+                failures=0
+                print('verified range through byte',end,flush=True)
+            except (OSError,EOFError,http.client.HTTPException) as exc:
+                dst.flush()
+                failures+=1
+                if failures>8:raise RuntimeError('resume limit') from None
+                print('retry',type(exc).__name__,'offset',offset+dst.tell(),flush=True)
+                time.sleep(min(45,2**failures))
+    if path.stat().st_size!=size-offset:raise IOError('suffix length')
+
 def main():
-    if os.environ.get('GITHUB_ACTIONS')!='true':raise RuntimeError('Run from the public workflow only')
+    if os.environ.get('GITHUB_ACTIONS')!='true':raise RuntimeError('Public workflow only')
     repo='ghcr.io/'+os.environ['GITHUB_REPOSITORY_OWNER'].lower()+'/novia-wan'
-    stage=repo+':stage-'+os.environ['GITHUB_RUN_ID']
-    final=repo+':wan-'+version()[:16]
-    with tempfile.TemporaryDirectory() as td:
-        tmp=Path(td)/'layer.tar.gz'
-        with tarfile.open(tmp,'w:gz',compresslevel=2) as t:small(t)
-        crane('mutate',BASE,'--label','org.opencontainers.image.source=https://github.com/'+os.environ['GITHUB_REPOSITORY'],'--platform','linux/amd64','--append',str(tmp),'--env','PYTHONPATH=/opt/novia','--env','HF_HUB_OFFLINE=1','--env','USE_TF=0','--env','USE_FLAX=0','--env','NOVIA_WAN='+version(),'--tag',stage)
-        tmp.unlink()
-        for url,name,meta in records():
-            if meta['size']<100_000_000:continue
-            print(name,flush=True)
-            base=repo+'@'+crane('digest',stage)
-            for attempt in range(3):
-                try:
-                    src=base
-                    with fetch(url) as stream:
-                        for chunk in layers(stream,name,meta,tmp):
-                            crane('append','-b',src,'-f',str(chunk),'-t',stage)
-                            src=repo+'@'+crane('digest',stage)
-                    break
-                except Exception:
-                    tmp.unlink(missing_ok=True)
-                    if attempt==2:raise
-                    time.sleep(10)
-        crane('tag',stage,final.split(':')[-1])
-        ref=repo+'@'+crane('digest',final)
-        print(ref)
-        with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:f.write('Image: `'+ref+'`')
+    source=repo+'@'+CHECKPOINT
+    manifest=json.loads(retry(lambda:crane('manifest',source)))
+    if version()[:16]!='14f8e9a77837d59f' or len(manifest['layers'])!=14 or manifest['layers'][-1]['digest']!=PART0:
+        raise ValueError('checkpoint does not match; refusing clean build')
+    url,name,meta=next(x for x in records() if x[1].endswith('.gguf'))
+    stage=repo+':resume-'+version()[:16]
+    tag='wan-'+version()[:16]
+    def ready():
+        try:
+            digest=crane('digest',stage)
+            ref=repo+'@'+digest
+            current=json.loads(crane('manifest',ref))
+            if len(current['layers'])==15 and current['layers'][:-1]==manifest['layers']:
+                return ref
+        except subprocess.CalledProcessError:pass
+    ref=ready()
+    if not ref:
+        with tempfile.TemporaryDirectory() as td:
+            td=Path(td)
+            print('Reusing 14 published layers. Verifying first GGUF segment.',flush=True)
+            prefix=retry(lambda:prefix_hash(repo,td/'prefix.gz'))
+            suffix=td/'suffix.bin'
+            download_remaining(url,meta['size'],suffix)
+            with suffix.open('rb') as fd:
+                while data:=fd.read(4*1024**2):prefix.update(data)
+            if prefix.hexdigest()!=meta['sha256']:raise ValueError('full GGUF SHA256 mismatch')
+            chunk=td/'suffix.tar.gz'
+            with tarfile.open(chunk,'w:gz',compresslevel=1) as t,suffix.open('rb') as fd:
+                entry=tarfile.TarInfo('opt/wan/gguf.1')
+                entry.size=suffix.stat().st_size
+                t.addfile(entry,fd)
+            suffix.unlink()
+            def push():
+                prior=ready()
+                if prior:return prior
+                crane('append','-b',source,'-f',str(chunk),'-t',stage)
+                return ready()
+            ref=retry(push)
+            if not ref:raise RuntimeError('missing verified manifest')
+    retry(lambda:crane('tag',ref,tag))
+    if crane('digest',repo+':'+tag)!=ref.split('@')[1]:raise RuntimeError('release digest mismatch')
+    print(ref,flush=True)
+    with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:f.write('Image: '+ref)
 if __name__=='__main__':main()
 
